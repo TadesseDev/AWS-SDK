@@ -1,0 +1,8 @@
+node_modules/
+cdk.out/
+.env
+*.log
+
+# AWS credentials must never be committed
+*accessKeys*.csv
+*credentials*
