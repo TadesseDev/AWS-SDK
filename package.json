@@ -18,7 +18,9 @@
     "destroy": "cdk destroy"
   },
   "dependencies": {
+    "@aws-sdk/client-dynamodb": "^3.1175.0",
     "@aws-sdk/client-secrets-manager": "^3.1175.0",
+    "@aws-sdk/util-dynamodb": "^3.996.9",
     "aws-cdk-lib": "^2.278.0",
     "constructs": "^10.8.1",
     "zod": "^4.6.7"

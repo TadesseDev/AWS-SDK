@@ -1,5 +1,6 @@
 import { CfnOutput, Duration, RemovalPolicy, Stack, type StackProps } from "aws-cdk-lib";
 import { HttpApi, HttpMethod } from "aws-cdk-lib/aws-apigatewayv2";
+import { AttributeType, Billing, TableV2 } from "aws-cdk-lib/aws-dynamodb";
 import { HttpLambdaIntegration } from "aws-cdk-lib/aws-apigatewayv2-integrations";
 import { Architecture, Runtime } from "aws-cdk-lib/aws-lambda";
 import { NodejsFunction } from "aws-cdk-lib/aws-lambda-nodejs";
@@ -20,13 +21,25 @@ export class GatewayStack extends Stack {
       removalPolicy: RemovalPolicy.DESTROY,
     });
 
+    // One row per partner event ID, used for idempotency (Step 3). Rows expire via TTL (epoch seconds in `expiresAt`).
+    const processedEvents = new TableV2(this, "ProcessedEvents", {
+      partitionKey: { name: "pk", type: AttributeType.STRING },
+      billing: Billing.onDemand(), // pay per request; nothing when idle
+      timeToLiveAttribute: "expiresAt",
+      removalPolicy: RemovalPolicy.DESTROY, // lab only; production keeps RETAIN + point-in-time recovery
+    });
+
     const ingestFn = new NodejsFunction(this, "IngestFn", {
       entry: "src/ingest/handler.ts",
       runtime: Runtime.NODEJS_22_X,
       architecture: Architecture.ARM_64, // cheaper per GB-second than x86
       memorySize: 256,
       timeout: Duration.seconds(10), // API Gateway gives up at 30s; ack fast, do work async
-      environment: { WEBHOOK_SECRET_ARN: webhookSecret.secretArn, NODE_OPTIONS: "--enable-source-maps" },
+      environment: {
+        WEBHOOK_SECRET_ARN: webhookSecret.secretArn,
+        PROCESSED_EVENTS_TABLE: processedEvents.tableName,
+        NODE_OPTIONS: "--enable-source-maps",
+      },
       logGroup: new LogGroup(this, "IngestLogs", {
         retention: RetentionDays.ONE_WEEK,
         removalPolicy: RemovalPolicy.DESTROY,
@@ -34,6 +47,7 @@ export class GatewayStack extends Stack {
       bundling: { minify: true, sourceMap: true },
     });
     webhookSecret.grantRead(ingestFn); // least privilege: this function, this secret, read only
+    processedEvents.grantWriteData(ingestFn); // PutItem/UpdateItem only; conflicts read the old item via ReturnValuesOnConditionCheckFailure
 
     const api = new HttpApi(this, "PartnerApi", { description: "Partner webhook ingress (lab)" });
     api.addRoutes({

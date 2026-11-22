@@ -53,8 +53,30 @@ export interface PaymentSettled {
   sourceVersion: 1 | 2;
 }
 
-// YOU implement this (Step 2). See test/partner-events.test.ts.
-// Hint: never parse money with parseFloat ("0.1 + 0.2"); split the string on "." instead.
-export function toPaymentSettled(_event: PartnerEvent): PaymentSettled {
-  throw new Error("not implemented");
+/** "12.5" → 1250. String arithmetic, never parseFloat: 0.29 * 100 is 28.999999999999996. */
+function decimalToMinor(amount: string): number {
+  const [whole = "0", fraction = ""] = amount.split(".");
+  return Number(whole) * 100 + Number(fraction.padEnd(2, "0"));
+}
+
+export function toPaymentSettled(event: PartnerEvent): PaymentSettled {
+  const common = {
+    eventId: event.id,
+    paymentId: event.data.payment_id,
+    currency: event.data.currency,
+    accountRef: event.data.account_ref,
+    occurredAt: event.occurred_at,
+  };
+
+  // Switching on the discriminant narrows the type, and the `never` check makes adding v3 a compile error here.
+  switch (event.version) {
+    case 1:
+      return { ...common, amountMinor: decimalToMinor(event.data.amount), feesMinor: 0, sourceVersion: 1 };
+    case 2:
+      return { ...common, amountMinor: event.data.amount_minor, feesMinor: event.data.fees_minor, sourceVersion: 2 };
+    default: {
+      const unreachable: never = event;
+      throw new Error(`unsupported version: ${JSON.stringify(unreachable)}`);
+    }
+  }
 }
