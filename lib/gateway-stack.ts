@@ -4,8 +4,10 @@ import { AttributeType, Billing, TableV2 } from "aws-cdk-lib/aws-dynamodb";
 import { HttpLambdaIntegration } from "aws-cdk-lib/aws-apigatewayv2-integrations";
 import { Architecture, Runtime } from "aws-cdk-lib/aws-lambda";
 import { NodejsFunction } from "aws-cdk-lib/aws-lambda-nodejs";
+import { SqsEventSource } from "aws-cdk-lib/aws-lambda-event-sources";
 import { LogGroup, RetentionDays } from "aws-cdk-lib/aws-logs";
 import { Secret } from "aws-cdk-lib/aws-secretsmanager";
+import { Queue } from "aws-cdk-lib/aws-sqs";
 import type { Construct } from "constructs";
 
 // The whole lab lives in this one stack so `cdk destroy` removes everything.
@@ -29,6 +31,25 @@ export class GatewayStack extends Stack {
       removalPolicy: RemovalPolicy.DESTROY, // lab only; production keeps RETAIN + point-in-time recovery
     });
 
+    // --- Queue + DLQ (Step 4) -------------------------------------------------------
+    // Messages that fail maxReceiveCount times land here for a human (alarm + runbook in Step 6).
+    // 14 days = the SQS maximum, so nothing expires before someone looks at it.
+    const paymentsDlq = new Queue(this, "PaymentsDlq", {
+      retentionPeriod: Duration.days(14),
+      enforceSSL: true, // deny any non-TLS access in the queue policy
+    });
+
+    const processTimeout = Duration.seconds(30);
+
+    const paymentsQueue = new Queue(this, "PaymentsQueue", {
+      // While a worker holds a message it's invisible to others. AWS guidance: >= 6x the function
+      // timeout, so a slow or retrying batch isn't redelivered to a second worker mid-flight.
+      visibilityTimeout: Duration.seconds(processTimeout.toSeconds() * 6),
+      retentionPeriod: Duration.days(4),
+      deadLetterQueue: { queue: paymentsDlq, maxReceiveCount: 3 }, // 3 failed receives -> DLQ
+      enforceSSL: true,
+    });
+
     const ingestFn = new NodejsFunction(this, "IngestFn", {
       entry: "src/ingest/handler.ts",
       runtime: Runtime.NODEJS_22_X,
@@ -38,6 +59,7 @@ export class GatewayStack extends Stack {
       environment: {
         WEBHOOK_SECRET_ARN: webhookSecret.secretArn,
         PROCESSED_EVENTS_TABLE: processedEvents.tableName,
+        PAYMENTS_QUEUE_URL: paymentsQueue.queueUrl,
         NODE_OPTIONS: "--enable-source-maps",
       },
       logGroup: new LogGroup(this, "IngestLogs", {
@@ -49,6 +71,43 @@ export class GatewayStack extends Stack {
     webhookSecret.grantRead(ingestFn); // least privilege: this function, this secret, read only
     processedEvents.grantWriteData(ingestFn); // PutItem/UpdateItem only; conflicts read the old item via ReturnValuesOnConditionCheckFailure
 
+    paymentsQueue.grantSendMessages(ingestFn); // ingest may only send, never consume
+
+    // --- Process Lambda (consumes the queue) -----------------------------------------
+    const processFn = new NodejsFunction(this, "ProcessFn", {
+      entry: "src/process/handler.ts",
+      runtime: Runtime.NODEJS_22_X,
+      architecture: Architecture.ARM_64,
+      memorySize: 256,
+      timeout: processTimeout,
+      environment: {
+        PROCESSED_EVENTS_TABLE: processedEvents.tableName,
+        PAYMENTS_DLQ_URL: paymentsDlq.queueUrl,
+        // The "third-party API" we call. Override with: cdk deploy -c partnerApiUrl=https://...
+        PARTNER_API_URL:
+          this.node.tryGetContext("partnerApiUrl") ?? "https://boards-api.greenhouse.io/v1/boards/greenhouse/jobs",
+        NODE_OPTIONS: "--enable-source-maps",
+      },
+      logGroup: new LogGroup(this, "ProcessLogs", {
+        retention: RetentionDays.ONE_WEEK,
+        removalPolicy: RemovalPolicy.DESTROY,
+      }),
+      bundling: { minify: true, sourceMap: true },
+    });
+
+    // Event source mapping: Lambda polls SQS for us and invokes processFn with batches.
+    // Also grants processFn receive/delete/change-visibility on the queue.
+    processFn.addEventSource(
+      new SqsEventSource(paymentsQueue, {
+        batchSize: 10,
+        maxBatchingWindow: Duration.seconds(1), // wait up to 1s to fill a batch: fewer, fuller invocations
+        reportBatchItemFailures: true, // only failed messages are retried, not the whole batch
+        maxConcurrency: 2, // cap parallel workers -> caps load on the partner API (rate limits)
+      }),
+    );
+    paymentsDlq.grantSendMessages(processFn); // permanent failures go straight to the DLQ
+    processedEvents.grantWriteData(processFn); // conditional status update queued -> processed
+
     const api = new HttpApi(this, "PartnerApi", { description: "Partner webhook ingress (lab)" });
     api.addRoutes({
       path: "/webhooks/partner",
@@ -58,5 +117,7 @@ export class GatewayStack extends Stack {
 
     new CfnOutput(this, "WebhookUrl", { value: `${api.apiEndpoint}/webhooks/partner` });
     new CfnOutput(this, "WebhookSecretName", { value: webhookSecret.secretName });
+    new CfnOutput(this, "PaymentsQueueUrl", { value: paymentsQueue.queueUrl });
+    new CfnOutput(this, "PaymentsDlqUrl", { value: paymentsDlq.queueUrl });
   }
 }
